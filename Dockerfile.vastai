@@ -1,0 +1,166 @@
+# Multi-stage Dockerfile for vast.ai deployment
+# Combines frontend and backend into a single container for easy deployment
+
+# Stage 1: Build Frontend
+FROM node:18-alpine AS frontend-builder
+
+WORKDIR /app/frontend
+
+# Copy frontend package files
+COPY rwhisymp-frontend/package*.json ./
+COPY rwhisymp-frontend/bun.lockb* ./
+
+# Install frontend dependencies
+RUN if [ -f "bun.lockb" ]; then \
+      npm install -g bun && bun install; \
+    else \
+      npm ci; \
+    fi
+
+# Copy frontend source
+COPY rwhisymp-frontend/ ./
+
+# Build frontend for production
+RUN if [ -f "bun.lockb" ]; then \
+      bun run build; \
+    else \
+      npm run build; \
+    fi
+
+# Stage 2: Production - NVIDIA CUDA with Python and Nginx
+FROM nvidia/cuda:12.1.0-runtime-ubuntu22.04
+
+# Set environment variables
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTHONUNBUFFERED=1
+ENV CUDA_VISIBLE_DEVICES=0
+ENV WHISPER_MODEL=medium.en
+ENV FLASK_ENV=production
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    # Python and pip
+    python3 \
+    python3-pip \
+    python3-dev \
+    # Audio processing
+    ffmpeg \
+    # Web server
+    nginx \
+    # Utilities
+    curl \
+    git \
+    supervisor \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create app directory
+WORKDIR /app
+
+# Copy and install Python requirements
+COPY rwhisymp-backend/requirements.txt ./
+RUN python3 -m pip install --no-cache-dir --upgrade pip setuptools wheel && \
+    python3 -m pip install --no-cache-dir -r requirements.txt
+
+# Copy backend application
+COPY rwhisymp-backend/app.py ./
+
+# Copy built frontend from previous stage
+COPY --from=frontend-builder /app/frontend/dist /var/www/html
+
+# Copy nginx configuration optimized for vast.ai
+COPY rwhisymp-frontend/nginx.vastai.conf /etc/nginx/nginx.conf
+
+# Create supervisor configuration for running multiple services
+RUN mkdir -p /var/log/supervisor
+COPY <<EOF /etc/supervisor/conf.d/supervisord.conf
+[supervisord]
+nodaemon=true
+user=root
+logfile=/var/log/supervisor/supervisord.log
+pidfile=/var/run/supervisord.pid
+
+[program:nginx]
+command=nginx -g "daemon off;"
+autostart=true
+autorestart=true
+stderr_logfile=/var/log/supervisor/nginx.err.log
+stdout_logfile=/var/log/supervisor/nginx.out.log
+
+[program:whisper-backend]
+command=python3 /app/app.py
+directory=/app
+autostart=true
+autorestart=true
+stderr_logfile=/var/log/supervisor/whisper.err.log
+stdout_logfile=/var/log/supervisor/whisper.out.log
+environment=PYTHONUNBUFFERED="1",CUDA_VISIBLE_DEVICES="0"
+
+[program:whisper-preload]
+command=python3 -c "import whisper; whisper.load_model('medium.en')"
+directory=/app
+autostart=true
+autorestart=false
+startsecs=0
+stderr_logfile=/var/log/supervisor/preload.err.log
+stdout_logfile=/var/log/supervisor/preload.out.log
+priority=100
+EOF
+
+# Create startup script for vast.ai
+COPY <<EOF /app/start-vastai.sh
+#!/bin/bash
+
+echo "🚀 Starting Whisper WebRTC on vast.ai..."
+
+# Show system info
+echo "GPU Info:"
+nvidia-smi || echo "No GPU detected - running on CPU"
+
+echo "System Resources:"
+df -h
+free -h
+
+# Pre-download Whisper model to avoid cold start delays
+echo "📥 Pre-loading Whisper model..."
+python3 -c "import whisper; print('Loading model...'); model = whisper.load_model('${WHISPER_MODEL}'); print('Model loaded successfully!')" || echo "Model preload failed, will load on first request"
+
+# Start supervisor to manage all services
+echo "🎯 Starting all services..."
+exec /usr/bin/supervisord -c /etc/supervisor/conf.d/supervisord.conf
+EOF
+
+RUN chmod +x /app/start-vastai.sh
+
+# Create health check script
+COPY <<EOF /app/health-check.sh
+#!/bin/bash
+# Check if both nginx and python backend are running
+nginx_status=\$(curl -s -o /dev/null -w "%{http_code}" http://localhost/health 2>/dev/null || echo "000")
+backend_status=\$(curl -s -o /dev/null -w "%{http_code}" http://localhost:5000/health 2>/dev/null || echo "000")
+
+if [ "\$nginx_status" = "200" ] && [ "\$backend_status" = "200" ]; then
+    echo "✅ All services healthy"
+    exit 0
+else
+    echo "❌ Service check failed - Nginx: \$nginx_status, Backend: \$backend_status"
+    exit 1
+fi
+EOF
+
+RUN chmod +x /app/health-check.sh
+
+# Expose ports
+EXPOSE 80 5000
+
+# Add health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=3 \
+    CMD /app/health-check.sh
+
+# Create volume for model cache
+VOLUME ["/root/.cache/whisper"]
+
+# Set working directory
+WORKDIR /app
+
+# Start command
+CMD ["/app/start-vastai.sh"]

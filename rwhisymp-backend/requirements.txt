@@ -1,0 +1,10 @@
+# Pinning versions for compatibility
+Flask==2.3.3
+python-socketio==5.11.2
+python-engineio==4.9.0
+Flask-SocketIO==5.3.6
+
+# AI and Computation
+torch==2.1.2+cu121
+numpy==1.24.4
+openai-whisper==20231117
